@@ -53,8 +53,8 @@ public class ZHK_UIScript : UdonSharpBehaviour
              "どの高度で大気の暗転を停止させるかを指定する")]
     public float AtmosphereDarkMax = 50000;
     //
-    // [Header("Cloud Settings")] public Material CloudMat;
-    // public float baseHeight = 10000f;
+    [Header("Cloud Settings")] public Material CloudMat;
+    public float baseHeight = 10000f;
     
     [Tooltip("Enable Player Debugging 'Sphere' \n \n プレイヤーデバッグ「スフィア」を有効化する")]
     public bool showDebugPlayerPos; // <-- Positional debugger for the stations
@@ -71,9 +71,13 @@ public class ZHK_UIScript : UdonSharpBehaviour
     [Header("!!! シーンに存在する車両の量を変更する場合、この変数にすべての同期スクリプトを追加してください。 !!!")]
     public SAV_SyncScript_OWML[] saccSyncList;
 
-    [Tooltip("This specifies the update interval rate for a player to send his current position when not piloting an aircraft. Best to keep it 0.4 seconds. \n \n" +
-             "航空機を操縦していない時に、プレイヤーが現在位置を送信する際の更新間隔レートを指定します。0.4秒を目安にするとよいでしょう。")]
-    public float PlayerUpdateRate = 0.4f;
+    [Tooltip("Boats/hoverbikes only: every SAV_FloatScript in the scene, so a chunk shift (from any cause - piloting, walking, or an idle boat you happen to own) can refresh its cached water-height raycasts instead of leaving them stale. \n \n " +
+             "ボート・ホバーバイク専用：シーン内のすべてのSAV_FloatScript。チャンク移動（操縦・徒歩・所有しているだけの無人ボートのいずれが原因でも）が発生した際に、キャッシュされた水面高さのレイキャストを古い値のまま放置せず更新できるようにします。")]
+    public SAV_FloatScript[] floatScriptList;
+
+    [Tooltip("Minimum interval (seconds) between a player's position updates when not piloting an aircraft. Updates are only sent when the player's movement changes, so this caps the rate rather than setting it. Best to keep it around 0.12 seconds. \n \n" +
+             "航空機を操縦していない時に、プレイヤーが現在位置を送信する最小間隔（秒）。動きが変化した時のみ送信されるため、これは送信レートの上限になります。0.12秒前後を目安にするとよいでしょう。")]
+    public float PlayerUpdateRate = 0.12f;
 
     [Tooltip("Specifies the interval time whenever a player hasn't received a station from the instance owner and requests for one. Best to keep it at 15 seconds. \n \n " +
              "インスタンスの所有者からステーションを受け取っていないプレイヤーが、ステーションを要求する際のインターバル時間を指定します。15秒を目安にするとよいでしょう。")]
@@ -124,6 +128,7 @@ public class ZHK_UIScript : UdonSharpBehaviour
 
     private bool holdCTRL;
     private bool holdAlt;
+    public Vector3 Offsets;
 
     // public UdonBehaviour TriggerScriptPlugin; // For future plugin
 
@@ -135,10 +140,10 @@ public class ZHK_UIScript : UdonSharpBehaviour
             Skybox.SetFloat("_AtmosphereThickness", baseAtmos);
         }
         //
-        // if (CloudMat != null)
-        // {
-        //     CloudMat.SetFloat("_FromHeight", baseHeight);
-        // }
+        if (CloudMat != null)
+        {
+            CloudMat.SetFloat("_FromHeight", baseHeight);
+        }
 
         localPlayer = Networking.LocalPlayer;
 
@@ -204,10 +209,18 @@ public class ZHK_UIScript : UdonSharpBehaviour
         {
             if (xstation.Player != null)
             {
-                xstation.oldPos = xstation.CurrentPlayerPosition + Map.position;
-                xstation.stationObject.transform.position = xstation.CurrentPlayerPosition + Map.position;
+                // Stations keep their smoothed position map-relative; just re-place them in the new frame now.
+                xstation.ApplyVisualPosition();
                 Debug.Log("Updated Station: "+ xstation.PlayerID);
             }
+        }
+
+        // FloatScript caches water heights from raycasts done before the shift, in the old coordinate
+        // frame. Only locally-owned floats are actually simulating (SAV_FloatScript disables itself on
+        // clients that don't own the vehicle), so gameObject.activeInHierarchy is the right filter here.
+        foreach (var f in floatScriptList)
+        {
+            if (f != null && f.gameObject.activeInHierarchy) { f.InitializeDepth(); }
         }
     }
 
@@ -217,24 +230,38 @@ public class ZHK_UIScript : UdonSharpBehaviour
         {
             kIndex = 0;
         }
-        
-        Rigidbody xx = ((Rigidbody) SAVs[kIndex].GetProgramVariable("VehicleRigidbody"));
-        
-        if (xx!=null &&  Vector3.Distance(localPlayer.GetPosition(), xx.position) > DistanceKinematicCheck &&
-            !((SaccAirVehicle) SAVs[kIndex]).Piloting)
+
+        SaccEntity entityControl = (SaccEntity) SAVs[kIndex].GetProgramVariable("EntityControl");
+        Rigidbody xx = entityControl != null ? entityControl.VehicleRigidbody : null;
+
+        // Turrets (SaccAAGunController) and anything else with no Rigidbody have nothing
+        // for this function to manage - skip the rigidbody/SaccAirVehicle-specific logic entirely.
+        if (xx != null)
         {
-            // Debug.Log("Is Kinematic set loop " + kIndex);
-            SaccAirVehicle sav;
-            if ((!(bool) SAVs[kIndex].GetProgramVariable("Piloting") ||
-                 !(bool) SAVs[kIndex].GetProgramVariable("Passenger")))
+            if (Vector3.Distance(localPlayer.GetPosition(), xx.position) > DistanceKinematicCheck &&
+                !((SaccAirVehicle) SAVs[kIndex]).Piloting)
             {
-                if(!xx.isKinematic)
+                // Debug.Log("Is Kinematic set loop " + kIndex);
+                if ((!(bool) SAVs[kIndex].GetProgramVariable("Piloting") ||
+                     !(bool) SAVs[kIndex].GetProgramVariable("Passenger")))
                 {
-                    xx.isKinematic = true;
-                    Debug.Log("Kinematic set to:" + xx.isKinematic);
+                    if(!xx.isKinematic)
+                    {
+                        xx.isKinematic = true;
+                        Debug.Log("Kinematic set to:" + xx.isKinematic);
+                    }
+                }
+                else
+                {
+                    if(xx.isKinematic)
+                    {
+                        xx.isKinematic = false;
+                        Debug.Log("Kinematic set to:" + xx.isKinematic);
+                        // xx.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic; // return to continuous dynamic
+                    }
                 }
             }
-            else
+            else if (Vector3.Distance(localPlayer.GetPosition(), xx.position) < DistanceKinematicCheck)
             {
                 if(xx.isKinematic)
                 {
@@ -242,15 +269,6 @@ public class ZHK_UIScript : UdonSharpBehaviour
                     Debug.Log("Kinematic set to:" + xx.isKinematic);
                     // xx.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic; // return to continuous dynamic
                 }
-            }
-        }
-        else if (xx!=null && Vector3.Distance(localPlayer.GetPosition(), xx.position) < DistanceKinematicCheck)
-        {
-            if(xx.isKinematic)
-            {
-                xx.isKinematic = false;
-                Debug.Log("Kinematic set to:" + xx.isKinematic);
-                // xx.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic; // return to continuous dynamic
             }
         }
 
@@ -277,7 +295,8 @@ public class ZHK_UIScript : UdonSharpBehaviour
             }
         }
         
-        offsetHeight = OWML!=null ? (-Map.position.y +  OWML.VehicleRigidBody.transform.position.y) * 3.28084f : (-Map.position.y + localPlayer.GetPosition().y) * 3.28084f ;
+        // Turrets (no VehicleRigidBody) fall through to the local player's position, same as not being in a vehicle at all.
+        offsetHeight = (OWML!=null && OWML.VehicleRigidBody!=null) ? (-Map.position.y +  OWML.VehicleRigidBody.transform.position.y) * 3.28084f : (-Map.position.y + localPlayer.GetPosition().y) * 3.28084f ;
 
         if (initTimer > initializedTimer && !initialized)
         {
@@ -326,6 +345,14 @@ public class ZHK_UIScript : UdonSharpBehaviour
         {
             AltitudeAnimator.SetFloat(AltitudeParameter, offsetHeight - MaximumAltitude);
         }
+        
+        if (CloudMat != null)
+        {
+            Vector3 MapOffset = Vector3.zero;
+            MapOffset = -Map.position;
+            CloudMat.SetVector("_OffsetXYZ", new Vector4(MapOffset.x+Offsets.x, -MapOffset.y+(baseHeight - Offsets.y),
+                MapOffset.z +(Offsets.z), 0));
+        }
 
         if (Skybox != null)
         {
@@ -343,11 +370,10 @@ public class ZHK_UIScript : UdonSharpBehaviour
                 
                 // Code Block for clouds as a shader. You may add your own system for the clouds. 
 
-                // if (CloudMat != null)
-                // {
-                //     CloudMat.SetVector("_OffsetXYZ", new Vector4(Offsets.x, baseHeight - Offsets.y, Offsets.z, 0));
-                // }
+
             }
+            
+ 
 
             if (OWML == null && doPlayerSkybox)
             {

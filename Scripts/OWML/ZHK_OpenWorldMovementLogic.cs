@@ -17,6 +17,9 @@ public class ZHK_OpenWorldMovementLogic : UdonSharpBehaviour
 {
     [Tooltip("Required: The Aircraft's SAVController \n \n 必須 航空機のSAVController")]
     [InspectorName("SaccAirVehicle / SaccGroundVehicle")]public UdonBehaviour EngineControl;
+    [Tooltip("Required instead of EngineControl for turrets: The Turret's SaccAAGunController \n \n タレットの場合、EngineControlの代わりに必須：タレットのSaccAAGunController")]
+    public UdonBehaviour AAGunControl;
+    public bool NoEngineControl;
     
     [System.NonSerialized] public  Transform Map; 
     private Transform startAreaTransform;
@@ -47,19 +50,46 @@ public class ZHK_OpenWorldMovementLogic : UdonSharpBehaviour
     [Tooltip("Required: Vehicle's Rigid Body \n \n 必須 車両のRigidBody ")]
     public Rigidbody VehicleRigidBody;
     public float respawnHeight = 1.8f;
+
+    // Resolves the entity reference from either EngineControl (planes/ground/sea vehicles)
+    // or AAGunControl (turrets), since turrets don't have an EngineControl assigned.
+    private SaccEntity GetEntityControl()
+    {
+        if (EngineControl != null) return (SaccEntity)EngineControl.GetProgramVariable("EntityControl");
+        if (AAGunControl != null) return (SaccEntity)AAGunControl.GetProgramVariable("EntityControl");
+        return null;
+    }
+
+    // Same idea as GetEntityControl, but returns the generic control reference itself,
+    // for things like UIScript.PlayerAircraft that just need *a* vehicle/turret reference.
+    private UdonBehaviour GetControl()
+    {
+        if (EngineControl != null) return EngineControl;
+        return AAGunControl;
+    }
+
     public void Start()
     {
-        Entity = (SaccEntity)EngineControl.GetProgramVariable("EntityControl");
+        Entity = GetEntityControl();
+        if (Entity == null)
+        {
+            Debug.LogError("[ZHK_OWML] No EngineControl or AAGunControl assigned. THIS SCRIPT WILL NOT WORK WITHOUT ONE OF THEM.", this);
+            gameObject.SetActive(false);
+            return;
+        }
         GameObject xx = VRCInstantiate(UIScript.EmptyTransform.gameObject);
         startAreaTransform = xx.transform;
         Vector3 pos = Entity.transform.position;
         startAreaTransform.position = new Vector3(pos.x, pos.y + respawnHeight, pos.z);
         startAreaTransform.parent = originalParent;
 
-        SAV = EngineControl.gameObject.GetComponent<SaccAirVehicle>();
-        SGV = EngineControl.gameObject.GetComponent<SaccGroundVehicle>();
-        SSV = EngineControl.gameObject.GetComponent<SaccSeaVehicle>();
-        
+        if (EngineControl != null)
+        {
+            SAV = EngineControl.gameObject.GetComponent<SaccAirVehicle>();
+            SGV = EngineControl.gameObject.GetComponent<SaccGroundVehicle>();
+            SSV = EngineControl.gameObject.GetComponent<SaccSeaVehicle>();
+        }
+
         // Debug.Log(UIScript, UIScript);
         // Debug.Log(UIScript.Map, UIScript.Map);
             if (UIScript.Map != null)
@@ -80,10 +110,13 @@ public class ZHK_OpenWorldMovementLogic : UdonSharpBehaviour
 
     public void SFEXT_L_EntityStart()
     {
-        SAV = EngineControl.gameObject.GetComponent<SaccAirVehicle>();
-        SGV = EngineControl.gameObject.GetComponent<SaccGroundVehicle>();
-        SSV = EngineControl.gameObject.GetComponent<SaccSeaVehicle>();
-        
+        if (EngineControl != null)
+        {
+            SAV = EngineControl.gameObject.GetComponent<SaccAirVehicle>();
+            SGV = EngineControl.gameObject.GetComponent<SaccGroundVehicle>();
+            SSV = EngineControl.gameObject.GetComponent<SaccSeaVehicle>();
+        }
+
         if (UIScript.Map != null)
         {
             Map = UIScript.Map;
@@ -95,8 +128,9 @@ public class ZHK_OpenWorldMovementLogic : UdonSharpBehaviour
         }
         
         gameObject.SetActive(true);
-        Entity = (SaccEntity)EngineControl.GetProgramVariable("EntityControl");
-        VehicleRigidBody = (Rigidbody)EngineControl.GetProgramVariable("VehicleRigidbody");
+        Entity = GetEntityControl();
+        // Turrets (AAGunControl) have no VehicleRigidbody - keep whatever was assigned in the inspector, if anything.
+        if (EngineControl != null) VehicleRigidBody = (Rigidbody)EngineControl.GetProgramVariable("VehicleRigidbody");
 
         // localPlayer = Networking.LocalPlayer;
         AnchorCoordsPosition = Entity.transform.position;
@@ -179,7 +213,7 @@ public class ZHK_OpenWorldMovementLogic : UdonSharpBehaviour
     public void CallForRespawn()
     {
         AnchorCoordsPosition = startPos;
-        bool Occupied = (bool) EngineControl.GetProgramVariable("Occupied");
+        bool Occupied = EngineControl != null && (bool) EngineControl.GetProgramVariable("Occupied");
         // bool dead = Entity.dead;
         if (Networking.IsOwner(gameObject) &&  !Occupied )
         {
@@ -192,16 +226,20 @@ public class ZHK_OpenWorldMovementLogic : UdonSharpBehaviour
     {
         if (Entity == null)
         {
-            Entity = (SaccEntity)EngineControl.GetProgramVariable("EntityControl");
+            Entity = GetEntityControl();
         }
-        if (EngineControl != null) MovementLogic();
+        // if (EngineControl != null) MovementLogic();
+    }
+
+    void FixedUpdate(){
+        if (EngineControl != null || AAGunControl != null) MovementLogic();
     }
 
     public void movePersonToOWML()
     {
         if (UIScript != null && UIScript.PlayerAircraft == null)
         {
-            UIScript.PlayerAircraft = EngineControl;
+            UIScript.PlayerAircraft = GetControl();
             UIScript.OWML = this;
             if(UIScript.stationObject!=null) UIScript.stationObject.inVehicle = true;
         }
@@ -258,14 +296,30 @@ public class ZHK_OpenWorldMovementLogic : UdonSharpBehaviour
                     Entity.transform.SetParent(targetParent);
                     moved = true;
                     UIScript.OWML = this;
-                    UIScript.PlayerAircraft = EngineControl;
+                    UIScript.PlayerAircraft = GetControl();
                 }
 
                 //Move by chunks
                 var dist = Vector3.Distance(AnchorCoordsPosition, Entity.transform.position);
                 if (dist > (UIScript.ChunkDistance) /*|| walkingMode*/){ //If more than set chunk distance
                     AnchorCoordsPosition = Entity.transform.position;
+                    // Setting transform.position directly on a GameObject with a live Rigidbody (rather than
+                    // going through the Rigidbody API) can let physics misread the teleport as sudden motion,
+                    // corrupting velocity for a frame (e.g. FloatScript's buoyancy reading a bogus velocity
+                    // right as the chunk shift happens). Save and reassert the real velocity across the jump.
+                    Vector3 savedVelocity = Vector3.zero;
+                    Vector3 savedAngularVelocity = Vector3.zero;
+                    if (VehicleRigidBody != null)
+                    {
+                        savedVelocity = VehicleRigidBody.velocity;
+                        savedAngularVelocity = VehicleRigidBody.angularVelocity;
+                    }
                     Entity.transform.position = Vector3.zero;
+                    if (VehicleRigidBody != null)
+                    {
+                        VehicleRigidBody.velocity = savedVelocity;
+                        VehicleRigidBody.angularVelocity = savedAngularVelocity;
+                    }
                     Map.transform.position = Map.position - AnchorCoordsPosition;
                     //Call chunk update to update every aircraft other than yours based on the offset when entering a chunk
                     UIScript.doChunkUpdate(AnchorCoordsPosition);

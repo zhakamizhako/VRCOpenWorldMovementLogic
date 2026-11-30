@@ -14,7 +14,7 @@ public class SAV_SyncScript_OWML : UdonSharpBehaviour
         [Range(0.05f, 1f)]
     public float updateInterval = 0.2f;
 
-    [Tooltip("Delay between updates in seconds when the sync has entered idle mode")]
+    [Tooltip("Seconds the vehicle must stay still before entering idle mode (stops sending until it moves again)")]
     public float IdleModeUpdateInterval = 3f;
 
     [Tooltip("Freeze the vehicle's position when it's dead? Turn off for boats that sink etc")]
@@ -98,6 +98,7 @@ public class SAV_SyncScript_OWML : UdonSharpBehaviour
     private Rigidbody VehicleRigid;
     private bool Initialized = false;
     private bool IdleUpdateMode;
+    private bool IdleFinalSent;
     private bool Piloting;
     private bool Occupied;
     private bool Grounded;
@@ -124,13 +125,15 @@ public class SAV_SyncScript_OWML : UdonSharpBehaviour
 
     private void Start()
     {
+        SaccEntity entityControl = (SaccEntity) SAVControl.GetProgramVariable("EntityControl");
         if (!VehicleRigid)
         {
-            VehicleRigid = ((SaccEntity) SAVControl.GetProgramVariable("EntityControl")).GetComponent<Rigidbody>();
+            VehicleRigid = entityControl.GetComponent<Rigidbody>();
         }
 
         if (!TestTransform)
-            { TestTransform = VehicleRigid.transform; }
+            // Stationary entities (e.g. turrets) have no Rigidbody - fall back to the entity's own transform.
+            { TestTransform = VehicleRigid != null ? VehicleRigid.transform : entityControl.transform; }
 #if UNITY_EDITOR
             else { TestMode = true; }
 #endif
@@ -139,33 +142,23 @@ public class SAV_SyncScript_OWML : UdonSharpBehaviour
     public void SFEXT_L_EntityStart()
     {
         Initialized = true;
-        VehicleTransform = ((SaccEntity) SAVControl.GetProgramVariable("EntityControl")).transform;
-        VehicleRigid = (Rigidbody) SAVControl.GetProgramVariable("VehicleRigidbody");
+        SaccEntity entityControl = (SaccEntity) SAVControl.GetProgramVariable("EntityControl");
+        VehicleTransform = entityControl.transform;
+        // Read the rigidbody off the SaccEntity itself rather than SAVControl - SaccAAGunController (turrets)
+        // has no "VehicleRigidbody" symbol, so GetProgramVariable would silently return null here.
+        VehicleRigid = entityControl.VehicleRigidbody;
             Extrapolation_Raw /* = L_LastPingAdjustedPosition */ = L_PingAdjustedPosition = O_Position = VehicleTransform.position;
         /* O_LastRotation2 = */
         O_LastRotation = O_Rotation_Q = VehicleTransform.rotation;
         VRCPlayerApi localPlayer = Networking.LocalPlayer;
         bool InEditor = localPlayer == null;
-        if (!InEditor)
+        IsOwner = InEditor || localPlayer.isMaster;
+        // Stationary entities (e.g. turrets) have no Rigidbody - nothing to set drag on.
+        if (VehicleRigid != null)
         {
-            if (localPlayer.isMaster)
-            {
-                IsOwner = true;
-                VehicleRigid.drag = 0;
-                VehicleRigid.angularDrag = 0;
-            }
-            else
-            {
-                IsOwner = false;
-                VehicleRigid.drag = 9999;
-                VehicleRigid.angularDrag = 9999;
-            }
-        }
-        else
-            {//play mode in editor
-            IsOwner = true;
-            VehicleRigid.drag = 9999;
-            VehicleRigid.angularDrag = 9999;
+            float drag = (IsOwner && !InEditor) ? 0 : 9999; //play mode in editor always uses 9999 even when owner
+            VehicleRigid.drag = drag;
+            VehicleRigid.angularDrag = drag;
         }
 
         ResetSyncTimes();
@@ -179,16 +172,19 @@ public class SAV_SyncScript_OWML : UdonSharpBehaviour
     public void ActivateScript()
     {
         gameObject.SetActive(true);
-        VehicleRigid.constraints = RigidbodyConstraints.None;
-        if (IsOwner)
+        if (VehicleRigid != null)
         {
-            VehicleRigid.isKinematic = false;
-            VehicleRigid.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic;
-        }
-        else
-        {
-                if (!NonOwnerEnablePhysics) { VehicleRigid.isKinematic = true; }
-                VehicleRigid.collisionDetectionMode = CollisionDetectionMode.Discrete;
+            VehicleRigid.constraints = RigidbodyConstraints.None;
+            if (IsOwner)
+            {
+                VehicleRigid.isKinematic = false;
+                VehicleRigid.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic;
+            }
+            else
+            {
+                    if (!NonOwnerEnablePhysics) { VehicleRigid.isKinematic = true; }
+                    VehicleRigid.collisionDetectionMode = CollisionDetectionMode.Discrete;
+            }
         }
 
         nextUpdateTime = StartupServerTime + (double) (Time.time - StartupLocalTime + Random.Range(0f, updateInterval));
@@ -200,10 +196,13 @@ public class SAV_SyncScript_OWML : UdonSharpBehaviour
     {
         L_UpdateTime = lastframetime = StartupServerTime + (double) (Time.time - StartupLocalTime);
         IsOwner = true;
-        VehicleRigid.isKinematic = false;
-        VehicleRigid.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic;
-        VehicleRigid.drag = 0;
-        VehicleRigid.angularDrag = 0;
+        if (VehicleRigid != null)
+        {
+            VehicleRigid.isKinematic = false;
+            VehicleRigid.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic;
+            VehicleRigid.drag = 0;
+            VehicleRigid.angularDrag = 0;
+        }
         nextUpdateTime = StartupServerTime + (double) (Time.time - StartupLocalTime) - .01f;
     }
 
@@ -216,10 +215,13 @@ public class SAV_SyncScript_OWML : UdonSharpBehaviour
         ExtrapDirection_Smooth = O_CurVel;
         RotExtrapolation_Raw = RotationLerper = /* O_LastRotation2 = */ O_LastRotation = O_Rotation_Q;
         LastCurAngMom = CurAngMom = Quaternion.identity;
+        if (VehicleRigid != null)
+        {
             if (!NonOwnerEnablePhysics) { VehicleRigid.isKinematic = true; }
             VehicleRigid.collisionDetectionMode = CollisionDetectionMode.Discrete;
-        VehicleRigid.drag = 9999;
-        VehicleRigid.angularDrag = 9999;
+            VehicleRigid.drag = 9999;
+            VehicleRigid.angularDrag = 9999;
+        }
         UpdatesSentWhileStill = 0;
     }
 
@@ -273,7 +275,7 @@ public class SAV_SyncScript_OWML : UdonSharpBehaviour
             {
                 ResetSyncTimes();
                 time = Networking.GetServerTimeInSeconds(); //because we just ResetSyncTimes()'d
-                if (AntiWarp) //let's see if we can fix the physics jerkiness for observers if the FPS is extremely low
+                if (AntiWarp && VehicleRigid != null) //let's see if we can fix the physics jerkiness for observers if the FPS is extremely low
                 {
                     double acctime = time;
                     double accuratedelta = acctime - lastframetime;
@@ -300,10 +302,12 @@ public class SAV_SyncScript_OWML : UdonSharpBehaviour
                 if (!Networking.IsClogged || Piloting)
                 {
                     //check if the vehicle has moved enough from it's last sent location and rotation to bother exiting idle mode
-                    bool Still = !Piloting && Grounded &&
-                                 ((((OWML ? OWML.Map.position + VehicleTransform.position : VehicleTransform.position) -
-                                    O_Position).magnitude < IdleMovementRange) &&
-                                  Quaternion.Angle(VehicleTransform.rotation, O_Rotation_Q) < IdleRotationRange);
+                    //OWML: PosSync is map-relative (-Map + pos), so compare in the same space as what was sent.
+                    Vector3 CurPos = OWML ? OWML.PosSync : VehicleTransform.position;
+                    //No rigidbody (turrets etc.) never gets SFEXT_G_TouchDown, but can't move under physics either, so treat as grounded.
+                    bool Still = !Piloting && (Grounded || VehicleRigid == null) &&
+                                 ((CurPos - O_Position).magnitude < IdleMovementRange) &&
+                                 Quaternion.Angle(VehicleTransform.rotation, O_Rotation_Q) < IdleRotationRange;
 
                     if (Still)
                     {
@@ -317,23 +321,30 @@ public class SAV_SyncScript_OWML : UdonSharpBehaviour
                         ExitIdleMode();
                     }
 
-                    //never use rigidbody values for position or rotation because the interpolation/extrapolation from update is needed for it to be smooth
-                    O_Position = OWML ? (OWML.PosSync) : VehicleTransform.position;
-                    O_Rotation_Q = VehicleTransform.rotation;
-                    //convert each euler angle to shorts to save bandwidth
-                    float smv = short.MaxValue;
-                    O_RotationX = (short) (O_Rotation_Q.x * smv);
-                    O_RotationY = (short) (O_Rotation_Q.y * smv);
-                    O_RotationZ = (short) (O_Rotation_Q.z * smv);
-                    O_RotationW = (short) (O_Rotation_Q.w * smv);
+                    //idle: send one final resting update, then stay silent until it moves again (late joiners still get the last state via manual sync)
+                    if (!(IdleUpdateMode && IdleFinalSent))
+                    {
+                        //never use rigidbody values for position or rotation because the interpolation/extrapolation from update is needed for it to be smooth
+                        O_Position = CurPos;
+                        O_Rotation_Q = VehicleTransform.rotation;
+                        //convert each euler angle to shorts to save bandwidth
+                        float smv = short.MaxValue;
+                        O_RotationX = (short) (O_Rotation_Q.x * smv);
+                        O_RotationY = (short) (O_Rotation_Q.y * smv);
+                        O_RotationZ = (short) (O_Rotation_Q.z * smv);
+                        O_RotationW = (short) (O_Rotation_Q.w * smv);
 
-                    O_CurVel = VehicleRigid.velocity;
+                        // Stationary entities (e.g. turrets) have no Rigidbody - they never move, so velocity is zero.
+                        O_CurVel = VehicleRigid != null ? VehicleRigid.velocity : Vector3.zero;
 
-                    O_UpdateTime = time; //send servertime of update
-                    RequestSerialization();
+                        O_UpdateTime = time; //send servertime of update
+                        RequestSerialization();
+                        if (IdleUpdateMode) { IdleFinalSent = true; }
+                    }
                 }
 
-                nextUpdateTime = time + (IdleUpdateMode ? IdleModeUpdateInterval : updateInterval);
+                //keep checking at the normal rate even when idle - the movement check is local and free, so a bumped vehicle wakes up within one interval
+                nextUpdateTime = time + updateInterval;
             }
 #if UNITY_EDITOR
             if (TestMode)
@@ -412,7 +423,7 @@ public class SAV_SyncScript_OWML : UdonSharpBehaviour
     private void EnterIdleMode()
         { IdleUpdateMode = true; }
     private void ExitIdleMode()
-        { IdleUpdateMode = false; }
+        { IdleUpdateMode = false; IdleFinalSent = false; }
     public override void OnDeserialization()
     {
         if (!IsOwner) //only do anything if OnDeserialization was for this script
@@ -551,7 +562,7 @@ public class SAV_SyncScript_OWML : UdonSharpBehaviour
 
     public void SFEXT_O_Explode() //all the things players see happen when the vehicle explodes
     {
-        if (IsOwner && FreezePositionOnDeath)
+        if (IsOwner && FreezePositionOnDeath && VehicleRigid != null)
         {
             VehicleRigid.drag = 9999;
             VehicleRigid.angularDrag = 9999;
@@ -560,7 +571,7 @@ public class SAV_SyncScript_OWML : UdonSharpBehaviour
 
     public void SFEXT_G_ReAppear()
     {
-        if (IsOwner)
+        if (IsOwner && VehicleRigid != null)
         {
             VehicleRigid.drag = 0;
             VehicleRigid.angularDrag = 0;
@@ -569,7 +580,7 @@ public class SAV_SyncScript_OWML : UdonSharpBehaviour
 
     public void SFEXT_O_MoveToSpawn()
     {
-        if (IsOwner)
+        if (IsOwner && VehicleRigid != null)
         {
             VehicleRigid.drag = 9999;
             VehicleRigid.angularDrag = 9999;

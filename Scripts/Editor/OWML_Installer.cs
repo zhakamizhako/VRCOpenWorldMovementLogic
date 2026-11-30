@@ -205,6 +205,10 @@ public class OWML_Installer : EditorWindow
             //TODO: search doesn't work, apply using proxy
             var OWMLSyncInScence = scene.GetRootGameObjects().SelectMany(o => o.GetComponentsInChildren<SAV_SyncScript_OWML>());
             UIScript.saccSyncList = OWMLSyncInScence.ToArray();
+            // includeInactive: true - the FloatScript child object starts disabled in every vehicle
+            // prefab (only enabled at runtime for the owner), so the default search would find none.
+            var FloatScriptsInScene = scene.GetRootGameObjects().SelectMany(o => o.GetComponentsInChildren<SAV_FloatScript>(true));
+            UIScript.floatScriptList = FloatScriptsInScene.ToArray();
         }
         /*
         EditorGUILayout.HelpBox("Check list after set vehicles:\n" +
@@ -289,6 +293,13 @@ public class OWML_Installer : EditorWindow
         if(SAVControl!=null) SAVControl.RepeatingWorld = false; //Added a checker if not SAVControl based vehicle
         var SGVControl = vehicleObject.GetComponentInChildren<SaccGroundVehicle>();
         var SSVControl = vehicleObject.GetComponentInChildren<SaccSeaVehicle>();
+        var AAGunControl = vehicleObject.GetComponentInChildren<SaccAAGunController>();
+
+        if (SAVControl == null && SGVControl == null && SSVControl == null && AAGunControl == null)
+        {
+            // stop.
+            return;
+        }
 
         //Add check if OWMLComponent is already present or not.
         GameObject OWMLScriptObject;
@@ -307,7 +318,8 @@ public class OWML_Installer : EditorWindow
         if (SAVControl!=null) OWMLComponent.EngineControl = SAVControl.gameObject.GetComponent<UdonBehaviour>(); // If Aircraft
         if (SGVControl!=null) OWMLComponent.EngineControl = SGVControl.gameObject.GetComponent<UdonBehaviour>(); // If Ground Vehicle
         if (SSVControl != null) OWMLComponent.EngineControl = SSVControl.gameObject.GetComponent<UdonBehaviour>(); // If SaccSeaVehicle
-        
+        if (AAGunControl != null) OWMLComponent.AAGunControl = AAGunControl.gameObject.GetComponent<UdonBehaviour>(); // If Turret
+
         OWMLComponent.UIScript = UIScript;
         OWMLComponent.targetParent = targetParents;
         OWMLComponent.originalParent = vehicleObject.transform.parent;
@@ -348,7 +360,12 @@ public class OWML_Installer : EditorWindow
         {
             OWMLSyncScriptComponent.SAVControl = SSVControl;
         }
-        
+
+        if (AAGunControl != null)
+        {
+            OWMLSyncScriptComponent.SAVControl = AAGunControl;
+        }
+
         var syncScriptFound = vehicleObject.GetComponentInChildren<SAV_SyncScript>();
         if (syncScriptFound != null)
         {
@@ -367,30 +384,39 @@ public class OWML_Installer : EditorWindow
 
         bool foundOWMLSyncScript = false;
         bool foundOWML = false;
-        
+
         foreach (UdonSharpBehaviour x in entityControl.ExtensionUdonBehaviours)
         {
             if (x == OWMLSyncScriptComponent) foundOWMLSyncScript = true;
             if (x == OWMLComponent) foundOWML = true;
         }
         EditorUtility.SetDirty(entityControl);
-        UdonSharpBehaviour[] ExtensionUdonBehaviours = new UdonSharpBehaviour[entityControl.ExtensionUdonBehaviours.Length + (!foundOWML ? 1 : 0)];
-        
-        
+
+        // On a turret, the extension named "SyncScript" is SAAG_SyncScript (gun rotation sync),
+        // not a position sync script like SAV_SyncScript on planes/ground/sea vehicles - it must
+        // keep receiving extension events, so it can't be replaced in-place like the others.
+        // Instead, OWMLSyncScriptComponent needs its own dedicated slot for turrets.
+        bool needsDedicatedSyncSlot = AAGunControl != null && !foundOWMLSyncScript;
+        UdonSharpBehaviour[] ExtensionUdonBehaviours = new UdonSharpBehaviour[entityControl.ExtensionUdonBehaviours.Length
+            + (!foundOWML ? 1 : 0)
+            + (needsDedicatedSyncSlot ? 1 : 0)];
+
+
         int idx = 0;
         foreach (var each in entityControl.ExtensionUdonBehaviours)
         {
-            if (each.name == "SyncScript")
+            if (each.name == "SyncScript" && AAGunControl == null)
             {
                 ExtensionUdonBehaviours[idx] = OWMLSyncScriptComponent;
             }
             else
-            { 
+            {
             ExtensionUdonBehaviours[idx] = each;
             }
             idx += 1;
         }
-        if(!foundOWML) ExtensionUdonBehaviours[entityControl.ExtensionUdonBehaviours.Length] = OWMLComponent;
+        if(!foundOWML) { ExtensionUdonBehaviours[idx] = OWMLComponent; idx += 1; }
+        if(needsDedicatedSyncSlot) { ExtensionUdonBehaviours[idx] = OWMLSyncScriptComponent; idx += 1; }
         entityControl.ExtensionUdonBehaviours = ExtensionUdonBehaviours;
 
         //Configuring HUDController
@@ -463,7 +489,7 @@ public class OWML_Installer : EditorWindow
         var AAMs = vehicleObject.GetComponentsInChildren<DFUNC_AAM>(true);
         var AGMs = vehicleObject.GetComponentsInChildren<DFUNC_AGM>(true);
         var bombs = vehicleObject.GetComponentsInChildren<DFUNC_Bomb>(true);
-        var rockets = vehicleObject.GetComponentsInChildren<DFUNCP_Rockets>(true);
+        // var rockets = vehicleObject.GetComponentsInChildren<DFUNCP_Rockets>(true);
         foreach (var i in AAMs)
         {
             i.WorldParent = mapObject.transform;
@@ -479,13 +505,13 @@ public class OWML_Installer : EditorWindow
             i.WorldParent = mapObject.transform;
             EditorUtility.SetDirty(i);
         }
-        foreach (var i in rockets)
-        {
-            i.WorldParent = mapObject.transform;
-            EditorUtility.SetDirty(i);
-        }
+        // foreach (var i in rockets)
+        // {
+        //     i.WorldParent = mapObject.transform;
+        //     EditorUtility.SetDirty(i);
+        // }
         //Added debugger
-        Debug.Log(string.Format("{0} AAM, {1} AGM, {2} Bomb, {3} rocket modified", AAMs.Length, AGMs.Length, bombs.Length, rockets.Length));
+        Debug.Log(string.Format("{0} AAM, {1} AGM, {2} Bomb, {3} rocket modified", AAMs.Length, AGMs.Length, bombs.Length));
     }
     
     private void PlaceOWMLPrefab()

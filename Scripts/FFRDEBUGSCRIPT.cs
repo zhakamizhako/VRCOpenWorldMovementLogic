@@ -149,18 +149,22 @@ void Start()
                     if (UIScript.OWML != null)
                     {
                         toAdd = toAdd + "\n [OWML] + " +
-                                "\n PosSync:: \nx:" 
-                                + UIScript.OWML.PosSync.x + 
+                                "\n PosSync:: \nx:"
+                                + UIScript.OWML.PosSync.x +
                                 " \ny:" + UIScript.OWML.PosSync.y + "  " +
                                 "\nz:" + UIScript.OWML.PosSync.z +
                                 "\n AnchorCoordinates:: " +
                                 "\nx:[" + UIScript.OWML.AnchorCoordsPosition.x + "] " +
                                 "\ny:[" +UIScript.OWML.AnchorCoordsPosition.y + "]  " +
                                 "\nz:[" + UIScript.OWML.AnchorCoordsPosition.z + "]"+
-                                "\n Moved:" + UIScript.OWML.moved+
-                                "\n Distance To AC:\n" +
+                                "\n Moved:" + UIScript.OWML.moved;
+                        // Turrets have no VehicleRigidBody - skip the distance-to-AC line for them.
+                        if (UIScript.OWML.VehicleRigidBody != null)
+                        {
+                            toAdd = toAdd + "\n Distance To AC:\n" +
                                 Vector3.Distance(UIScript.OWML.AnchorCoordsPosition,
                                     UIScript.OWML.VehicleRigidBody.transform.position);
+                        }
                     }
                     text = text + toAdd;
                 }

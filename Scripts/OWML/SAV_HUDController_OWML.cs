@@ -21,7 +21,7 @@ public class SAV_HUDController_OWML : UdonSharpBehaviour
     [Tooltip("Transform of the pilot seat's target eye position, HUDController is automatically moved to this position in Start() to ensure perfect alignment. Not required")]
     public Transform PilotSeatAdjusterTarget;
     public UdonSharpBehaviour SAVControl;
-    public Animator HUDAnimator;
+    // public Animator HUDAnimator;
     public Text HUDText_G;
     public Text HUDText_mach;
     public Text HUDText_altitude;
@@ -64,6 +64,8 @@ public class SAV_HUDController_OWML : UdonSharpBehaviour
     private Vector3 Vel_PredictedCurVel;
     private Vector3 Vel_LastCurVel;
     private Vector3 Vel_NormalizedExtrapDir;
+
+    public bool hasStarted = false;
     private void Start()
     {
 
@@ -71,7 +73,7 @@ public class SAV_HUDController_OWML : UdonSharpBehaviour
         {
             PilotSeatAdjusterTarget = HBOld.PilotSeatAdjusterTarget;
             SAVControl = HBOld.SAVControl;
-            HUDAnimator = HBOld.HUDAnimator;
+            // HUDAnimator = HBOld.a;
             HUDText_G = HBOld.HUDText_G;
             HUDText_mach = HBOld.HUDText_mach;
             HUDText_altitude = HBOld.HUDText_altitude;
@@ -92,7 +94,7 @@ public class SAV_HUDController_OWML : UdonSharpBehaviour
         }
         
         EntityControl = (SaccEntity)SAVControl.GetProgramVariable("EntityControl");
-        HUDAnimator = EntityControl.GetComponent<Animator>();
+        // HUDAnimator = EntityControl.GetComponent<Animator>();
         VehicleTransform = EntityControl.transform;
 
         if (PilotSeatAdjusterTarget) { transform.position = PilotSeatAdjusterTarget.position; }
@@ -101,6 +103,8 @@ public class SAV_HUDController_OWML : UdonSharpBehaviour
         CenterOfMass = EntityControl.CenterOfMass;
 
         localPlayer = Networking.LocalPlayer;
+
+        hasStarted = true;
     }
     private void OnEnable()
     {
@@ -108,6 +112,11 @@ public class SAV_HUDController_OWML : UdonSharpBehaviour
     }
     private void LateUpdate()
     {
+        if (!hasStarted)
+        {
+            Start();
+            return;
+        }
         float SmoothDeltaTime = Time.smoothDeltaTime;
 
         //Velocity indicator

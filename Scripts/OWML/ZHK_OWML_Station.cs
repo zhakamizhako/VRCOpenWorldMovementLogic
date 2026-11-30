@@ -31,10 +31,43 @@ public class ZHK_OWML_Station : UdonSharpBehaviour
     
     [System.NonSerializedAttribute] [UdonSynced] public Vector3 CurrentPlayerPosition = Vector3.zero;
     [System.NonSerializedAttribute] [UdonSynced] public Quaternion CurrentPlayerRotation;
+    // Sent alongside position so remote clients can dead-reckon between updates instead of just chasing
+    // the last snapshot - same idea as SAV_SyncScript_OWML's vehicle extrapolation, simplified (no
+    // acceleration term - walking speed changes slowly enough that velocity alone reads as smooth).
+    [System.NonSerializedAttribute] [UdonSynced] public Vector3 CurrentPlayerVelocity = Vector3.zero;
+    [System.NonSerializedAttribute] [UdonSynced] private double O_UpdateTime;
+    private double O_LastUpdateTime = -1;
+    private double L_UpdateTime;
+    private Vector3 L_ExtrapolationOrigin;
+    private Vector3 L_ExtrapolationVelocity;
+
+    // Smooth clock: GetServerTimeInSeconds() is coarse and gets corrected in steps, so reading it every frame makes
+    // the extrapolation jitter. Anchor it once and advance with Time.time instead (same as SAV_SyncScript_OWML).
+    private double StartupServerTime;
+    private float StartupLocalTime;
+
+    // Remote smoothing. Everything is kept map-relative so a local chunk shift (Map jump) can't make players streak.
+    private Vector3 L_VisualLocal;       // where the remote player is drawn, map-relative
+    private Vector3 L_ErrorOffset;       // visual - prediction at the moment a new update arrived; decays to zero
+    private bool L_Initialized = false;  // first update after (re)assignment snaps instead of blending
+    private float L_Ping;                // seconds the last update was in flight
+    // Max time to dead-reckon past the last update. The sender mirrors this, so a player moving in a straight line
+    // still gets a refresh about this often, and a lost/late update can't run the prediction off forever.
+    private const float MaxExtrapolationTime = 0.5f;
+    private const float ErrorDecayRate = 10f;       // 1/s - correction blends out with a ~0.1s time constant
+    private const float RotationSmoothRate = 10f;   // 1/s
+    private const float SnapDistance = 10f;         // m - larger errors (respawn, teleport) snap instead of sliding
+
+    // Send-on-change: only send when receivers' dead-reckoning would be noticeably wrong.
+    private Vector3 S_SentPosition;
+    private Vector3 S_SentVelocity;
+    private Quaternion S_SentRotation = Quaternion.identity;
+    private bool S_HasSent = false;
+    private const float SendPositionError = 0.05f;  // m - drift between actual and what receivers predict
+    private const float SendVelocityChange = 0.25f; // m/s - start/stop/turn/jump
+    private const float SendRotationChange = 5f;    // degrees
     [System.NonSerializedAttribute] [UdonSynced, FieldChangeCallback(nameof(inVehicle))] public bool _inVehicle = false;
     [System.NonSerializedAttribute] [UdonSynced, FieldChangeCallback((nameof(PlayerID)))] public int _PlayerID = -1;
-    public Vector3 oldPos = Vector3.zero;
-    private Quaternion oldRot;
     private float timerPlayerUpdate = 0f;
     private float distanceFromCenter = 0f;
 
@@ -89,6 +122,34 @@ public class ZHK_OWML_Station : UdonSharpBehaviour
         stationObject.PlayerMobility = VRCStation.Mobility.Mobile;
         // stationObject.disableStationExit = true;
         LocalPlayer = Networking.LocalPlayer;
+        ResetSyncTimes();
+    }
+
+    public void ResetSyncTimes()
+    {
+        StartupServerTime = Networking.GetServerTimeInSeconds();
+        StartupLocalTime = Time.time;
+    }
+
+    private double SyncTime()
+    {
+        return StartupServerTime + (double)(Time.time - StartupLocalTime);
+    }
+
+    // Forces the next received update to snap and the next local update to send (station changed hands / respawn).
+    private void ResetSyncState()
+    {
+        L_Initialized = false;
+        L_ErrorOffset = Vector3.zero;
+        S_HasSent = false;
+    }
+
+    // Called by ZHK_UIScript.doChunkUpdate right after Map moves, so remote players are placed in the new frame
+    // immediately instead of one frame late (this station's Update may already have run this frame).
+    public void ApplyVisualPosition()
+    {
+        if (isMe || !L_Initialized || stationObject == null) { return; }
+        stationObject.transform.position = UIScript.Map.position + L_VisualLocal;
     }
 
     public void register(VRCPlayerApi z)
@@ -110,6 +171,7 @@ public class ZHK_OWML_Station : UdonSharpBehaviour
         // //
         
         Debug.Log("Player REGISTER RECEIVED:" + z.displayName);
+        ResetSyncState();
         Player = z;
         if (Player == Networking.LocalPlayer || Player.isLocal)
         {
@@ -165,6 +227,7 @@ public class ZHK_OWML_Station : UdonSharpBehaviour
         Debug.Log("UNREGISTERING" + PlayerID);
         inVehicle = false;
         CurrentPlayerPosition = Vector3.zero;
+        ResetSyncState();
         Player = null;
         PlayerID = -1;
         playerSet = false;
@@ -194,11 +257,39 @@ public class ZHK_OWML_Station : UdonSharpBehaviour
         Debug.Log("[OWML Station -"+gameObject.name+"] Public Unregister called.");
         inVehicle = false;
         CurrentPlayerPosition = Vector3.zero;
+        ResetSyncState();
         Player = null;
         PlayerID = -1;
         playerSet = false;
         SendCustomEventDelayedSeconds(nameof(delayDisable), 3);
         // gameObject.SetActive(false);
+    }
+
+    public override void OnDeserialization()
+    {
+        // Only the owner's client sends updates, so ignore our own loopback and genuinely-unchanged resends.
+        if (isMe || O_UpdateTime == O_LastUpdateTime) { return; }
+        O_LastUpdateTime = O_UpdateTime;
+        L_UpdateTime = SyncTime();
+        // Ping-compensate: the packet was already this far in flight when it arrived, so extrapolation counts from
+        // the send time, not the receive time. Clamped: a late joiner receives the last resting state, which may be minutes old.
+        L_Ping = Mathf.Clamp((float)(L_UpdateTime - O_UpdateTime), 0f, MaxExtrapolationTime);
+        L_ExtrapolationOrigin = CurrentPlayerPosition;
+        L_ExtrapolationVelocity = CurrentPlayerVelocity;
+        Vector3 predictedNow = L_ExtrapolationOrigin + (L_ExtrapolationVelocity * L_Ping);
+
+        // Instead of jumping to the new prediction, carry the difference over as an offset that fades out in Update.
+        if (L_Initialized && Vector3.Distance(L_VisualLocal, predictedNow) < SnapDistance)
+        {
+            L_ErrorOffset = L_VisualLocal - predictedNow;
+        }
+        else
+        {
+            L_ErrorOffset = Vector3.zero;
+            L_VisualLocal = predictedNow;
+            if (stationObject != null) { stationObject.transform.rotation = CurrentPlayerRotation; }
+            L_Initialized = true;
+        }
     }
 
     public override void OnPlayerRespawn(VRCPlayerApi player)
@@ -207,7 +298,8 @@ public class ZHK_OWML_Station : UdonSharpBehaviour
         {
             inVehicle = false;
             PlayerID = Networking.LocalPlayer.playerId; // force replacing it.
-            RequestSerialization();   
+            S_HasSent = false; // respawn is a teleport - send the new position right away
+            RequestSerialization();
             useSeat(); // Ey, quick fix
         }
     }
@@ -340,6 +432,8 @@ public class ZHK_OWML_Station : UdonSharpBehaviour
     
     void Update()
     {
+        // Time.time stalls relative to the server clock on hitches - re-anchor (same as SAV_SyncScript_OWML).
+        if (Time.deltaTime > .099f) { ResetSyncTimes(); }
         if (UIScript.showDebugPlayerPos)
         {
             if(!IndicatorDebug.activeSelf)IndicatorDebug.SetActive(true);
@@ -405,14 +499,42 @@ public class ZHK_OWML_Station : UdonSharpBehaviour
                 if ((!inVehicle || UIScript.syncEvenInVehicle))
                 {
                     PlayerPosition = Networking.LocalPlayer.GetPosition();
-                    if(/*!Networking.IsClogged && */timerPlayerUpdate > UIScript.PlayerUpdateRate)
+                    // PlayerUpdateRate is now the minimum interval between sends; within that, only send when
+                    // receivers' dead-reckoning (last sent pos + vel * t) would visibly diverge from the real player.
+                    // Standing still / walking straight sends little or nothing; starts, stops, turns and jumps go out immediately.
+                    if (timerPlayerUpdate >= UIScript.PlayerUpdateRate && !Networking.IsClogged)
                     {
-                        CurrentPlayerPosition = -UIScript.Map.position + Networking.LocalPlayer.GetPosition();  
-                        // stationObject.transform.position = PlayerPosition; //<-- StationObject syncing 'calling it a day'
-                        // CurrentPlayerPosition = stationObject.transform.localPosition;//<-- StationObject syncing 'calling it a day'
-                        CurrentPlayerRotation = Networking.LocalPlayer.GetRotation();
-                        RequestSerialization();
-                        timerPlayerUpdate = 0f;
+                        Vector3 pos = -UIScript.Map.position + PlayerPosition;
+                        Quaternion rot = Networking.LocalPlayer.GetRotation();
+                        Vector3 vel = Networking.LocalPlayer.GetVelocity();
+                        double now = SyncTime();
+
+                        bool send = !S_HasSent;
+                        if (!send)
+                        {
+                            // Mirror the receiver's prediction (same clamp) to know what they're currently showing.
+                            float sinceSent = Mathf.Min((float)(now - O_UpdateTime), MaxExtrapolationTime);
+                            Vector3 predicted = S_SentPosition + (S_SentVelocity * sinceSent);
+                            send = Vector3.Distance(pos, predicted) > SendPositionError
+                                   || Vector3.Distance(vel, S_SentVelocity) > SendVelocityChange
+                                   || Quaternion.Angle(rot, S_SentRotation) > SendRotationChange;
+                        }
+
+                        if (send)
+                        {
+                            CurrentPlayerPosition = pos;
+                            // stationObject.transform.position = PlayerPosition; //<-- StationObject syncing 'calling it a day'
+                            // CurrentPlayerPosition = stationObject.transform.localPosition;//<-- StationObject syncing 'calling it a day'
+                            CurrentPlayerRotation = rot;
+                            CurrentPlayerVelocity = vel;
+                            O_UpdateTime = now;
+                            RequestSerialization();
+                            S_SentPosition = pos;
+                            S_SentVelocity = vel;
+                            S_SentRotation = rot;
+                            S_HasSent = true;
+                            timerPlayerUpdate = 0f;
+                        }
                     }
                 }
                 
@@ -436,14 +558,18 @@ public class ZHK_OWML_Station : UdonSharpBehaviour
                 if (Player == null) { Player = Networking.GetOwner(gameObject); playerSet=true; }
                 if (stationObject != null)
                 {
-                    if (!inVehicle || UIScript.syncEvenInVehicle)
+                    if ((!inVehicle || UIScript.syncEvenInVehicle) && L_Initialized)
                     {
-                        // stationObject.transform.position = Vector3.MoveTowards(oldPos, UIScript.Map.position + CurrentPlayerPosition, 6);
-                        stationObject.transform.position = Vector3.Lerp(oldPos, UIScript.Map.position + CurrentPlayerPosition, Time.deltaTime * 10);
-                        // stationObject.transform.localPosition = Vector3.Lerp(oldPos,CurrentPlayerPosition, Time.deltaTime); //<-- stationObject local position syncing *Call it a day*
-                        stationObject.transform.rotation =  Quaternion.Slerp(oldRot, CurrentPlayerRotation, Time.deltaTime * 10);
-                        oldPos =  stationObject.transform.position;
-                        oldRot = stationObject.transform.rotation;
+                        // Dead-reckon from the last update using the sent velocity (clamped, mirrored by the sender),
+                        // plus the leftover correction from the last update fading out - no snapping when updates arrive.
+                        float timeSinceSend = Mathf.Min(L_Ping + (float)(SyncTime() - L_UpdateTime), MaxExtrapolationTime);
+                        Vector3 predicted = L_ExtrapolationOrigin + (L_ExtrapolationVelocity * timeSinceSend);
+                        L_ErrorOffset = L_ErrorOffset * Mathf.Exp(-ErrorDecayRate * Time.deltaTime);
+                        L_VisualLocal = predicted + L_ErrorOffset;
+                        // Map-relative -> world only at the very end, so a local chunk shift never shows as movement.
+                        stationObject.transform.position = UIScript.Map.position + L_VisualLocal;
+                        stationObject.transform.rotation = Quaternion.Slerp(stationObject.transform.rotation, CurrentPlayerRotation,
+                            1f - Mathf.Exp(-RotationSmoothRate * Time.deltaTime));
                     }
                 }
             }
